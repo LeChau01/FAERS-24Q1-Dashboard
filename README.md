@@ -10,7 +10,7 @@ A unified data pipeline and analytics platform for FAERS Q1 2024 data, built wit
 ### **1. Clone Repository**
 
 ```bash
-git clone https://github.com/LeChau01/FAERS-DiAna-Platform.git
+git clone https://github.com/LeChau01/FAERS-24Q1-Dashboard.git
 cd FAERS-DiAna-Analytics-Platform
 ```
 
