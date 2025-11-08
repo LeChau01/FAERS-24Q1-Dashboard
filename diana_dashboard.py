@@ -65,6 +65,86 @@ def get_connection(DB_PATH):
     """Create DuckDB connection."""
     return duckdb.connect(DB_PATH, read_only=True)
 
+@st.cache_data(ttl=3600)
+def load_prr_data(_con, top_n=100):
+    """
+    Fast PRR simplified computation (no B,D terms).
+    Returns top N drug–reaction pairs with simplified PRR.
+    """
+
+    query = f"""
+    WITH pair_counts AS (
+        SELECT d.drugname, r.pt AS reaction, COUNT(*) AS count
+        FROM faers_24_drug_name_all d
+        JOIN faers_24_reac_all r ON d.primaryid = r.primaryid
+        WHERE d.drugname IS NOT NULL AND r.pt IS NOT NULL
+        GROUP BY d.drugname, r.pt
+    )
+    SELECT * FROM pair_counts
+    """
+    df = _con.execute(query).df()
+
+    # Compute simplified PRR
+    drug_total = df.groupby("drugname")["count"].sum().rename("drug_total")
+    reac_total = df.groupby("reaction")["count"].sum().rename("reac_total")
+    df = df.merge(drug_total, on="drugname", how="left")
+    df = df.merge(reac_total, on="reaction", how="left")
+
+    df["PRR_simplified"] = (df["count"] / df["drug_total"]) / (df["count"] / df["reac_total"])
+
+    # Filter and sort
+    df = df[df["count"] >= 5].sort_values("PRR_simplified", ascending=False).head(top_n)
+    return df
+
+@st.cache_data(ttl=3600)
+def load_serious_outcome(_con, top_n=20):
+    """
+    Aggregate outcomes to classify serious vs non-serious ADRs.
+    Serious codes: DE, LT, HO, DS
+    """
+    query = """
+    SELECT d.drugname, o.outc_cod, COUNT(DISTINCT d.primaryid) AS count
+    FROM faers_24_drug_name_all d
+    JOIN faers_24_outc_all o ON d.primaryid = o.primaryid
+    WHERE d.drugname IS NOT NULL AND o.outc_cod IS NOT NULL
+    GROUP BY d.drugname, o.outc_cod
+    """
+    df = _con.execute(query).df()
+
+    serious_codes = ["DE", "LT", "HO", "DS"]
+    df["serious"] = df["outc_cod"].apply(lambda x: "Serious" if x in serious_codes else "Non-serious")
+
+    summary = df.groupby(["drugname", "serious"])["count"].sum().reset_index()
+    total = summary.groupby("drugname")["count"].sum()
+    summary["percent"] = summary.apply(lambda r: (r["count"] / total[r["drugname"]]) * 100, axis=1)
+
+    top_drugs = total.sort_values(ascending=False).head(top_n).index
+    summary = summary[summary["drugname"].isin(top_drugs)]
+    return summary
+
+@st.cache_data(ttl=3600)
+def load_drug_reaction_matrix(_con, top_n=20):
+    """Create drug-reaction matrix for heatmap."""
+    query = f"""
+    SELECT 
+        d.drugname, 
+        r.pt AS reaction,
+        COUNT(*) AS count
+    FROM faers_24_drug_name_all d
+    JOIN faers_24_reac_all r ON d.primaryid = r.primaryid
+    WHERE d.drugname IS NOT NULL AND r.pt IS NOT NULL
+    GROUP BY d.drugname, r.pt
+    ORDER BY count DESC
+    """
+    df = _con.execute(query).df()
+
+    # Lấy top N thuốc và phản ứng phổ biến
+    top_drugs = df.groupby("drugname")["count"].sum().nlargest(top_n).index
+    top_reactions = df.groupby("reaction")["count"].sum().nlargest(top_n).index
+    df = df[df["drugname"].isin(top_drugs) & df["reaction"].isin(top_reactions)]
+
+    pivot_df = df.pivot(index="reaction", columns="drugname", values="count").fillna(0)
+    return pivot_df
 
 @st.cache_data(ttl=3600)
 def load_overview_stats(_con):
@@ -255,7 +335,8 @@ def main():
             "Drug Safety Overview", 
             "Demographics",
             "Outcomes",
-            "Drug Search"
+            "Drug Search",
+            "Pharmacovigilance Analysis"  
             ])
 
         
@@ -317,15 +398,30 @@ def main():
             st.plotly_chart(fig, use_container_width=True)
             st.dataframe(reactions.style.format({'count': '{:,}'}), use_container_width=True)
 
+        # with tab3:
+        #     html_path = os.path.join(OUTPUT_DIR, "drug_reaction_heatmap.html")
+        #     if os.path.exists(html_path):
+        #         with open(html_path, 'r', encoding='utf-8') as f:
+        #             html_content = f.read()
+        #         st.components.v1.html(html_content, height=800, scrolling=True)
+        #     else:
+        #         st.error("drug_reaction_heatmap.html not found. Please run faers_analysis.py first.")
+        #         st.info(f"Expected location: {html_path}")
         with tab3:
-            html_path = os.path.join(OUTPUT_DIR, "drug_reaction_heatmap.html")
-            if os.path.exists(html_path):
-                with open(html_path, 'r', encoding='utf-8') as f:
-                    html_content = f.read()
-                st.components.v1.html(html_content, height=800, scrolling=True)
-            else:
-                st.error("drug_reaction_heatmap.html not found. Please run faers_analysis.py first.")
-                st.info(f"Expected location: {html_path}")
+            st.markdown("### Drug–Reaction Heatmap")
+
+            top_n = st.slider("Top N items", 10, 40, 20)
+            pivot_df = load_drug_reaction_matrix(con, top_n)
+
+            fig = px.imshow(
+                pivot_df,
+                color_continuous_scale="Reds",
+                aspect="auto",
+                title=f"Top {top_n} Drug–Reaction Co-occurrence Heatmap"
+            )
+            fig.update_layout(height=800, xaxis_title="Drug", yaxis_title="Reaction")
+            st.plotly_chart(fig, use_container_width=True)
+
 
     
     elif page == "Demographics":
@@ -443,6 +539,48 @@ def main():
             st.write("• zantac, humira, revlimid")
             st.write("• aspirin, ibuprofen, metformin")
             st.write("• Or any drug name from the Top Drugs page")
+
+    elif page == "Pharmacovigilance Analysis":
+        st.markdown("## Pharmacovigilance Deep Analysis")
+        st.markdown("Explore signal detection, outcome severity patterns.")
+        tab1, tab2 = st.tabs(["PRR Signal Detection", "Serious ADRs"])
+
+        # ---------- TAB 1: PRR Scatter ----------
+        with tab1:
+            top_n = st.slider("Limit number of pairs", 50, 100, 50)
+            prr_df = load_prr_data(con, top_n)
+            fig = px.scatter(
+                prr_df,
+                x="count",
+                # y="PRR",
+                y="PRR_simplified",
+                color="drugname",
+                size="count",
+                hover_data=["reaction"],
+                log_x=True,
+                log_y=True,
+                title=f"PRR Signal Detection (Top {top_n} Drug–Reaction pairs)"
+            )
+            fig.update_layout(height=700, xaxis_title="log(Count)", yaxis_title="log(PRR)")
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(prr_df.style.format({"PRR": "{:.2f}", "count": "{:,}"}), use_container_width=True)
+
+        # ---------- TAB 2: Serious vs Non-serious ----------
+        with tab2:
+            summary = load_serious_outcome(con)
+            fig = px.bar(
+                summary,
+                x="drugname",
+                y="percent",
+                color="serious",
+                barmode="stack",
+                text="percent",
+                title="Serious vs Non-serious ADRs per Drug (%)"
+            )
+            fig.update_traces(texttemplate="%{text:.1f}%", textposition="inside")
+            fig.update_layout(height=700, xaxis_title="Drug", yaxis_title="% ADRs")
+            st.plotly_chart(fig, use_container_width=True)
+            st.dataframe(summary.style.format({"percent": "{:.1f}"}), use_container_width=True)
     
     # Footer
     st.markdown("---")
